@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Ligne 1 — Saint-Omer ↔ Longuenesse — Carte & Horaires</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+  html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,'Helvetica Neue',Arial}
+  #map{height:55vh}
+  .container{max-width:1100px;margin:10px auto;padding:8px}
+  .top{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  .search{flex:1;display:flex;gap:8px}
+  input[type=text]{flex:1;padding:8px;border:1px solid #ccc;border-radius:6px}
+  button{padding:8px 10px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer}
+  .legend{margin-top:8px;font-size:14px}
+  table{width:100%;border-collapse:collapse;margin-top:10px}
+  th,td{border:1px solid #ddd;padding:8px;text-align:center}
+  th{background:#f6f6f6}
+  .poi-list{margin-top:8px}
+  .muted{color:#666;font-size:13px}
+  .note{font-size:13px;margin-top:8px;color:#444}
+</style>
+</head>
+<body>
+  <div class="container">
+    <h2>Ligne 1 — Saint‑Omer ↔ Longuenesse</h2>
+    <div class="top">
+      <div class="search">
+        <input id="addr1" type="text" value="120 rue de Calais, 62500 Saint-Omer" />
+        <input id="addr2" type="text" value="EILCO, La Malassise, Longuenesse" />
+        <button id="btnLocate">Localiser POIs</button>
+      </div>
+      <div>
+        <button id="btnReload">Recharger ligne 1</button>
+      </div>
+    </div>
+    <div class="muted">La carte charge la <b>relation OSM</b> correspondant à la <b>ligne 1</b> (si présente) via Overpass. Les points d'intérêt sont géocodés via Nominatim.</div>
+    <div id="map"></div>
+    <div class="legend">
+      <span><strong>Couleurs :</strong></span>
+      <span style="display:inline-block;width:12px;height:12px;background:#1f77b4;margin:0 6px;border-radius:2px;vertical-align:middle"></span> Lignes
+      <span style="display:inline-block;width:12px;height:12px;background:#2ca02c;margin:0 6px;border-radius:50%;vertical-align:middle"></span> Arrêts
+      <span style="display:inline-block;width:12px;height:12px;background:#ff7f0e;margin:0 6px;border-radius:2px;vertical-align:middle"></span> POI
+    </div>
+
+    <h3>Horaires (exemple en semaine) — Direction : Gare Saint‑Omer → Longuenesse (Campus)</h3>
+    <table id="table-td">
+      <thead><tr><th>Matin</th><th>Midi</th><th>Soir</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>06:30 — 06:47 — 07:06 — 07:23 — 07:43 — 08:00 — 08:19</td>
+          <td>11:30 — 11:50 — 12:10 — 12:30</td>
+          <td>18:00 — 18:20 — 18:40 — 19:02 — 19:28</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>Horaires (exemple en semaine) — Direction : Longuenesse (Campus) → Gare Saint‑Omer</h3>
+    <table id="table-rt">
+      <thead><tr><th>Matin</th><th>Midi</th><th>Soir</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>06:50 — 07:10 — 07:30 — 07:50 — 08:10</td>
+          <td>12:05 — 12:25 — 12:45</td>
+          <td>18:18 — 18:38 — 18:58 — 19:20</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="poi-list">
+      <h4>Points d'intérêt affichés :</h4>
+      <ul id="pois"></ul>
+    </div>
+
+    <div class="note">Remarques : les horaires sont un exemple basé sur les documents disponibles. Pour des horaires officiels (weekend, vacances, temps réel), consulte le site/mobilité locale ou demande-moi d'intégrer un GTFS si tu l'as.</div>
+  </div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const center = [50.738, 2.248];
+  const map = L.map('map').setView(center, 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OSM'}).addTo(map);
+
+  const routeLayer = L.geoJSON(null, {style:{color:'#1f77b4',weight:4}}).addTo(map);
+  const stopsLayer = L.geoJSON(null, {pointToLayer:(f,latlng)=>L.circleMarker(latlng,{radius:6,fillColor:'#2ca02c',color:'#2ca02c',fillOpacity:0.95})}).addTo(map);
+  const poiLayer = L.layerGroup().addTo(map);
+
+  async function fetchLine1() {
+    // Overpass: rechercher relation route=bus ref=1 près de Saint-Omer bbox
+    const bbox = map.getBounds();
+    const bb = `${bbox.getSouth()},${bbox.getWest()},${bbox.getNorth()},${bbox.getEast()}`;
+    const q = `[out:json][timeout:25];
+      (
+        relation["type"="route"]["route"="bus"]["ref"~"^1$"](${bb});
+      );
+      out body;
+      >;
+      out skel qt;`;
+    try {
+      const res = await fetch('https://overpass-api.de/api/interpreter', {method:'POST',body:new URLSearchParams({data:q})});
+      if(!res.ok) throw new Error('Overpass error '+res.status);
+      const json = await res.json();
+      const gj = osmtogeojson(json);
+      // filter features: linestrings -> routes, points -> stops
+      const routes = {type:'FeatureCollection',features:[]};
+      const stops = {type:'FeatureCollection',features:[]};
+      for(const f of gj.features){
+        if(!f.geometry) continue;
+        if(f.geometry.type.includes('Line')) {
+          // keep only those with route=bus or properties.ref
+          routes.features.push(f);
+        } else if(f.geometry.type === 'Point') {
+          const t = f.properties || {};
+          const isStop = t.highway==='bus_stop' || (t.public_transport && (t.public_transport==='stop_position' || t.public_transport==='platform'));
+          if(isStop) stops.features.push(f);
+        }
+      }
+      routeLayer.clearLayers();
+      stopsLayer.clearLayers();
+      if(routes.features.length===0){
+        alert('Impossible de trouver une relation "ligne 1" dans la zone via Overpass. Le tracé sera approximatif.');
+        drawFallback(); return;
+      }
+      routeLayer.addData(routes);
+      stopsLayer.addData(stops);
+      // fit bounds
+      const group = L.featureGroup([routeLayer,stopsLayer]);
+      map.fitBounds(group.getBounds().pad(0.2));
+      // bind popups
+      stopsLayer.eachLayer(l=>{
+        const p = l.feature.properties||{};
+        const name = p.name||'(arrêt sans nom)';
+        l.bindPopup(`<b>Arrêt</b> ${name}<br><small>Prochains passages (exemple): 07:06, 07:23, 07:43</small>`);
+      });
+      routeLayer.eachLayer(l=>{
+        const p = l.feature.properties||{};
+        const name = p.name||('Ligne '+(p.ref||'1'));
+        l.bindPopup(`<b>${name}</b><br>Ref: ${p.ref||'1'}<br>Opérateur: ${p.operator||'inconnu'}`);
+      });
+    } catch(e){
+      console.error(e);
+      alert('Erreur Overpass ou réseau. Je dessine un tracé simplifié de la ligne 1.');
+      drawFallback();
+    }
+  }
+
+  // Fallback simple: tracer une ligne approximative entre Saint-Omer gare and Longuenesse
+  function drawFallback(){
+    routeLayer.clearLayers(); stopsLayer.clearLayers();
+    const coords = [
+      [50.7481,2.2570], // Gare St-Omer approx
+      [50.7450,2.2520],
+      [50.7410,2.2470],
+      [50.7370,2.2420],
+      [50.7325,2.2380],
+      [50.7290,2.2335] // Longuenesse area approx
+    ];
+    const geo = {type:'Feature',properties:{name:'Ligne 1 (tracé approximatif)',ref:'1'},geometry:{type:'LineString',coordinates:coords.map(c=>[c[1],c[0]])}};
+    // Note: Leaflet expects lat,lng; but our geo uses [lng,lat]; we'll create polyline directly
+    L.polyline(coords,{color:'#1f77b4',weight:4}).addTo(routeLayer);
+    // create some stop markers along coords
+    const stops = [
+      {name:'Saint-Omer (Gare)',latlng:coords[0]},
+      {name:'La Poste',latlng:coords[1]},
+      {name:'Place Foch',latlng:coords[2]},
+      {name:'Painlevé',latlng:coords[3]},
+      {name:'Longuenesse (Campus) approx',latlng:coords[5]}
+    ];
+    stops.forEach(s=>{
+      L.circleMarker(s.latlng,{radius:6,fillColor:'#2ca02c',color:'#2ca02c',fillOpacity:0.95}).addTo(stopsLayer).bindPopup(`<b>Arrêt</b> ${s.name}`);
+    });
+    // fit
+    const all = [];
+    coords.forEach(c=>all.push(c));
+    map.fitBounds(all);
+  }
+
+  // Nominatim geocode function
+  async function geocode(q){
+    const url = 'https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(q);
+    const res = await fetch(url, {headers:{'Accept-Language':'fr'}});
+    if(!res.ok) throw new Error('Nominatim error '+res.status);
+    const arr = await res.json();
+    if(arr.length===0) return null;
+    return {lat:parseFloat(arr[0].lat),lon:parseFloat(arr[0].lon),display_name:arr[0].display_name};
+  }
+
+  async function locatePOIs(){
+    poiLayer.clearLayers();
+    const a1 = document.getElementById('addr1').value;
+    const a2 = document.getElementById('addr2').value;
+    const pois = [];
+    try{
+      const r1 = await geocode(a1); if(r1){pois.push({q:a1,loc:r1})}
+      const r2 = await geocode(a2); if(r2){pois.push({q:a2,loc:r2})}
+    }catch(e){
+      console.error(e); alert('Erreur de géocodage (Nominatim) : '+e.message); return;
+    }
+    const ul = document.getElementById('pois'); ul.innerHTML='';
+    if(pois.length===0){ ul.innerHTML='<li>Aucun POI trouvé (vérifie les adresses)</li>'; return; }
+    pois.forEach(p=>{
+      const li = document.createElement('li');
+      li.textContent = p.q + ' — ' + p.loc.display_name;
+      ul.appendChild(li);
+      const marker = L.marker([p.loc.lat,p.loc.lon],{title:p.q}).addTo(poiLayer);
+      marker.bindPopup(`<b>${p.q}</b><br>${p.loc.display_name}`);
+    });
+    // fit map to include POIs + route
+    const group = L.featureGroup([routeLayer,stopsLayer,poiLayer]);
+    try{ map.fitBounds(group.getBounds().pad(0.15)); }catch(e){/* ignore */}
+  }
+
+  // Include osmtogeojson lib dynamically
+  (function loadOSMtoGeoJSON(){
+    const s = document.createElement('script');
+    s.src = 'https://unpkg.com/osmtogeojson@3.0.0/osmtogeojson.js';
+    s.onload = ()=>{ fetchLine1(); };
+    s.onerror = ()=>{ alert('Impossible de charger la librairie osmtogeojson. La ligne sera dessinée approximativement.'); drawFallback(); };
+    document.head.appendChild(s);
+  })();
+
+  document.getElementById('btnLocate').addEventListener('click', locatePOIs);
+  document.getElementById('btnReload').addEventListener('click', fetchLine1);
+
+  // initial: locate POIs and fetch line
+  // small delay to allow libs
+  setTimeout(()=>{ locatePOIs(); }, 1200);
+
+</script>
+</body>
+</html>
